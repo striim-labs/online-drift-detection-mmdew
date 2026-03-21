@@ -1,3 +1,25 @@
+## Completed
+
+- [x] **Project scaffolding** — `pyproject.toml` (hatchling, core + dev/serve extras), `.gitignore`, `README.md`, `uv.lock`, directory structure (`src/mmdew/`, `tests/`, `scripts/`, `notebooks/`, `data/`). MMDEW class stub with River-compatible `update(x)`/`drift_detected` interface. Two passing smoke tests. Commit `8393cc7`.
+
+- [x] **Kernel and window modules** — `src/mmdew/kernel.py` (gaussian_kernel, kernel_sum, median_heuristic) and `src/mmdew/windows.py` (Window dataclass, create_window, merge_windows, compute_xy_sum, mmd_at_split, threshold). 10 new unit tests across `tests/test_kernel.py` (3 tests) and `tests/test_windows.py` (7 tests), 12 total passing. All functions reference specific Propositions/Lemmas from Kalinke et al. (2025).
+
+### Dev environment notes (uv + hatchling)
+
+The project uses `hatchling` as its build backend with `packages = ["src/mmdew"]` in `pyproject.toml`. The `uv sync --extra dev` command installs the package in editable mode via a `.pth` file in `.venv/lib/.../site-packages/`. If imports fail with `ModuleNotFoundError: No module named 'mmdew'`, the `.venv` is likely corrupted — delete it and recreate:
+
+```bash
+rm -rf .venv && uv sync --extra dev
+```
+
+Run the full test suite:
+
+```bash
+uv run pytest -v
+```
+
+---
+
 **Recommended stack:**
 - **Core implementation**: Pure Python with NumPy for kernel computations and the exponential window data structure. This matches the reference implementation and keeps the algorithm portable.
 - **Streaming interface**: Use **River** (https://riverml.xyz), the Python library for online/streaming machine learning. River provides a well-defined `base.DriftDetector` interface, handles the observation-by-observation processing loop, and integrates naturally with Python-based scoring services. It is the standard library for online learning in Python and already has ADWIN implemented, so MMDEW fits naturally as a new detector in the same interface.
