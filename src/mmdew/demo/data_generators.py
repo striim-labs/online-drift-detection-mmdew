@@ -58,32 +58,38 @@ DRIFT_TYPES = ["None", "Mean Shift", "Variance Change", "Distribution Change", "
 
 def _apply_mean_shift(
     data: np.ndarray, change_at: int, delta: float, gradual: bool,
+    revert_after: int = 0,
 ) -> np.ndarray:
     out = data.copy()
+    end = change_at + revert_after if revert_after > 0 else len(data)
+    end = min(end, len(data))
     if gradual:
-        ramp_len = min(100, len(data) - change_at)
+        ramp_len = min(100, end - change_at)
         for i in range(ramp_len):
             frac = (i + 1) / ramp_len
             out[change_at + i] += delta * frac
-        out[change_at + ramp_len:] += delta
+        out[change_at + ramp_len:end] += delta
     else:
-        out[change_at:] += delta
+        out[change_at:end] += delta
     return out
 
 
 def _apply_variance_change(
     data: np.ndarray, change_at: int, factor: float, gradual: bool,
+    revert_after: int = 0,
 ) -> np.ndarray:
     out = data.copy()
+    end = change_at + revert_after if revert_after > 0 else len(data)
+    end = min(end, len(data))
     if gradual:
-        ramp_len = min(100, len(data) - change_at)
+        ramp_len = min(100, end - change_at)
         for i in range(ramp_len):
             frac = (i + 1) / ramp_len
             scale = 1.0 + (factor - 1.0) * frac
             out[change_at + i] *= scale
-        out[change_at + ramp_len:] *= factor
+        out[change_at + ramp_len:end] *= factor
     else:
-        out[change_at:] *= factor
+        out[change_at:end] *= factor
     return out
 
 
@@ -93,30 +99,36 @@ def _apply_distribution_change(
     change_at: int,
     target_dist: str,
     dims: int,
+    revert_after: int = 0,
 ) -> np.ndarray:
     out = data.copy()
-    n_post = len(data) - change_at
+    end = change_at + revert_after if revert_after > 0 else len(data)
+    end = min(end, len(data))
+    n_post = end - change_at
     sampler = _DIST_SAMPLERS[target_dist]
-    out[change_at:] = sampler(rng, n_post, dims)
+    out[change_at:end] = sampler(rng, n_post, dims)
     return out
 
 
 def _apply_periodicity(
     data: np.ndarray, change_at: int, freq: float, gradual: bool,
+    revert_after: int = 0,
 ) -> np.ndarray:
     out = data.copy()
     n = len(data)
+    end = change_at + revert_after if revert_after > 0 else n
+    end = min(end, n)
     t = np.arange(n)
     signal = np.sin(2 * np.pi * freq * t)
     if gradual:
-        ramp_len = min(100, n - change_at)
+        ramp_len = min(100, end - change_at)
         envelope = np.zeros(n)
         for i in range(ramp_len):
             envelope[change_at + i] = (i + 1) / ramp_len
-        envelope[change_at + ramp_len:] = 1.0
+        envelope[change_at + ramp_len:end] = 1.0
     else:
         envelope = np.zeros(n)
-        envelope[change_at:] = 1.0
+        envelope[change_at:end] = 1.0
     out[:, 0] += signal * envelope * 3.0  # amplitude = 3 for visibility
     return out
 
@@ -131,6 +143,7 @@ class StreamData:
 
     data: np.ndarray           # shape (n, d)
     change_points: np.ndarray  # boolean array, True at change positions
+    revert_points: np.ndarray | None  # boolean array, True at revert positions
     labels: list[str] | None   # activity labels (HAR) or None
 
 
@@ -145,30 +158,46 @@ def generate_synthetic(
     target_dist: str = "Uniform",
     freq: float = 0.1,
     gradual: bool = False,
+    revert_after: int = 0,
     seed: int = 42,
 ) -> StreamData:
-    """Generate a synthetic data stream with optional drift injection."""
+    """Generate a synthetic data stream with optional drift injection.
+
+    Parameters
+    ----------
+    revert_after : int
+        If > 0, the drift is transient: the distribution reverts to the
+        pre-change distribution after this many observations past
+        ``change_at``.  If 0 (default), the drift is permanent.
+    """
     rng = np.random.default_rng(seed)
     sampler = _DIST_SAMPLERS[pre_dist]
     data = sampler(rng, n_total, dims)
 
     change_points = np.zeros(n_total, dtype=bool)
+    revert_points = np.zeros(n_total, dtype=bool)
 
     if drift_type == "None" or change_at >= n_total:
-        return StreamData(data=data, change_points=change_points, labels=None)
+        return StreamData(data=data, change_points=change_points,
+                          revert_points=None, labels=None)
 
     change_points[change_at] = True
+    if revert_after > 0:
+        revert_at = min(change_at + revert_after, n_total - 1)
+        revert_points[revert_at] = True
 
     if drift_type == "Mean Shift":
-        data = _apply_mean_shift(data, change_at, delta, gradual)
+        data = _apply_mean_shift(data, change_at, delta, gradual, revert_after)
     elif drift_type == "Variance Change":
-        data = _apply_variance_change(data, change_at, variance_factor, gradual)
+        data = _apply_variance_change(data, change_at, variance_factor, gradual, revert_after)
     elif drift_type == "Distribution Change":
-        data = _apply_distribution_change(rng, data, change_at, target_dist, dims)
+        data = _apply_distribution_change(rng, data, change_at, target_dist, dims, revert_after)
     elif drift_type == "Periodicity":
-        data = _apply_periodicity(data, change_at, freq, gradual)
+        data = _apply_periodicity(data, change_at, freq, gradual, revert_after)
 
-    return StreamData(data=data, change_points=change_points, labels=None)
+    rp = revert_points if revert_after > 0 else None
+    return StreamData(data=data, change_points=change_points,
+                      revert_points=rp, labels=None)
 
 
 # ---------------------------------------------------------------------------
@@ -225,4 +254,5 @@ def load_har(data_dir: str = "data/har", seed: int = 42) -> StreamData | None:
     le.fit(sorted(set(activity_names)))
     labels = [le.classes_[c] for c in y_perm]
 
-    return StreamData(data=data, change_points=change_points, labels=labels)
+    return StreamData(data=data, change_points=change_points,
+                      revert_points=None, labels=labels)

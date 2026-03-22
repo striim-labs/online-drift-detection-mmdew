@@ -18,6 +18,7 @@ def build_timeseries_figure(
     cursor: int,
     injection_points: list[int],
     drift_events: list[int],
+    revert_points: list[int] | None = None,
     view_window: int = 600,
 ) -> go.Figure:
     """Time-series chart of the data stream."""
@@ -39,6 +40,16 @@ def build_timeseries_figure(
                 annotation_position="top left",
                 annotation_font_size=10,
                 annotation_font_color="#E74C3C",
+            )
+
+    for rp in (revert_points or []):
+        if rp <= cursor:
+            fig.add_vline(
+                x=rp, line_dash="dash", line_color="#2ECC71", line_width=2,
+                annotation_text="Reverted",
+                annotation_position="top left",
+                annotation_font_size=10,
+                annotation_font_color="#2ECC71",
             )
 
     for det in drift_events:

@@ -75,8 +75,15 @@ if data_source == "Synthetic":
     elif drift_type == "Periodicity":
         freq = st.sidebar.slider("Frequency", 0.01, 0.5, 0.1, step=0.01)
 
+    revert_after = 0
     if drift_type != "None":
         gradual = st.sidebar.toggle("Gradual drift", value=False)
+        transient = st.sidebar.toggle("Transient drift (revert)", value=False)
+        if transient:
+            revert_after = st.sidebar.slider(
+                "Revert after N obs", 5, 200, 30, step=5,
+                help="Distribution reverts to pre-change after this many observations",
+            )
 
     st.sidebar.subheader("Paper Presets")
     preset_col1, preset_col2 = st.sidebar.columns(2)
@@ -95,6 +102,7 @@ else:
     target_dist = "Uniform"
     freq = 0.1
     gradual = False
+    revert_after = 0
     preset_normal_unif = False
     preset_normal_lap = False
     preset_normal_mix = False
@@ -108,6 +116,8 @@ if gamma_mode == "Manual":
     )
 else:
     gamma_val = None
+
+confirmation_window = st.sidebar.slider("Confirmation window", 1, 50, 1)
 
 # Threshold with auto-calibrate
 thresh_col, calib_col = st.sidebar.columns([3, 1])
@@ -133,10 +143,10 @@ def _build_config_key() -> str:
     if data_source == "Synthetic":
         return (
             f"syn|{dims}|{pre_dist}|{n_total}|{change_at}|{drift_type}|"
-            f"{delta}|{variance_factor}|{target_dist}|{freq}|{gradual}|"
-            f"{gamma_mode}|{gamma_val}|{threshold}"
+            f"{delta}|{variance_factor}|{target_dist}|{freq}|{gradual}|{revert_after}|"
+            f"{gamma_mode}|{gamma_val}|{threshold}|{confirmation_window}"
         )
-    return f"har|{gamma_mode}|{gamma_val}|{threshold}"
+    return f"har|{gamma_mode}|{gamma_val}|{threshold}|{confirmation_window}"
 
 
 def _make_synthetic_stream():
@@ -145,6 +155,7 @@ def _make_synthetic_stream():
         drift_type=drift_type, change_at=change_at,
         delta=delta, variance_factor=variance_factor,
         target_dist=target_dist, freq=freq, gradual=gradual,
+        revert_after=revert_after,
     )
 
 
@@ -155,7 +166,8 @@ def _apply_preset(total: int, cp: int, dist: str):
         drift_type="Distribution Change", change_at=cp,
         target_dist=dist, seed=42,
     )
-    return init_state(stream, gamma=gamma_val, threshold=threshold)
+    return init_state(stream, gamma=gamma_val, threshold=threshold,
+                      confirmation_window=confirmation_window)
 
 
 # Handle auto-calibration
@@ -202,7 +214,8 @@ if state is None or st.session_state.get("config_key") != config_key:
                 "```\nuv run python scripts/download_har.py\n```"
             )
             st.stop()
-    state = init_state(stream, gamma=gamma_val, threshold=threshold)
+    state = init_state(stream, gamma=gamma_val, threshold=threshold,
+                       confirmation_window=confirmation_window)
     st.session_state["config_key"] = config_key
 
 # Handle reset
@@ -213,7 +226,8 @@ if reset_btn:
         stream = load_har()
         if stream is None:
             st.stop()
-    state = init_state(stream, gamma=gamma_val, threshold=threshold)
+    state = init_state(stream, gamma=gamma_val, threshold=threshold,
+                       confirmation_window=confirmation_window)
     st.session_state["config_key"] = config_key
 
 # Handle run/pause
@@ -243,12 +257,17 @@ if d > 1:
 else:
     display_data = state.stream.data[:, 0]
 
-# Find injection points from change_points array
+# Find injection points and revert points from stream metadata
 injection_points = list(np.where(state.stream.change_points)[0])
+revert_points = (
+    list(np.where(state.stream.revert_points)[0])
+    if state.stream.revert_points is not None else None
+)
 
 # Time series chart
 ts_fig = build_timeseries_figure(
     display_data, state.cursor, injection_points, state.drift_events,
+    revert_points=revert_points,
 )
 st.plotly_chart(ts_fig, width="stretch", key="ts_chart")
 
@@ -265,6 +284,10 @@ with col_metrics:
     # Alert banner
     if state.detector.drift_detected:
         st.error("DRIFT DETECTED")
+    elif state.detector._confirm_count > 0:
+        cw = state.detector.confirmation_window
+        cc = state.detector._confirm_count
+        st.warning(f"Candidate drift ({cc}/{cw} confirmations)")
     elif state.cursor > 0 and state.detector.stats:
         ratio = state.detector.stats[-1] / threshold if threshold > 0 else 0
         if ratio > 0.7:

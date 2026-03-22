@@ -44,10 +44,14 @@ def init_state(
     stream: StreamData,
     gamma: float | None,
     threshold: float,
+    confirmation_window: int = 1,
     seed: int = 42,
 ) -> DemoState:
     """Create a fresh DemoState and store it in session_state."""
-    detector = MMDEW(gamma=gamma, threshold=threshold, seed=seed)
+    detector = MMDEW(
+        gamma=gamma, threshold=threshold,
+        confirmation_window=confirmation_window, seed=seed,
+    )
     pca_1d = _compute_pca(stream.data)
     state = DemoState(
         detector=detector,

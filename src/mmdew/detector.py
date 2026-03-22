@@ -44,6 +44,12 @@ class MMDEW:
         Fixed MMD² threshold for online drift detection.  If *None*, the
         detector records ``max(MMD²)`` per step in ``self.stats`` for
         external calibration (no online detection).
+    confirmation_window : int
+        Number of consecutive threshold exceedances required before
+        declaring drift.  Default is 1 (immediate detection, preserving
+        legacy behavior).  Higher values require the MMD² signal to stay
+        above threshold for multiple steps, filtering out transient spikes.
+        Pre-change windows are kept intact during the confirmation period.
     min_elements_per_window : int
         Minimum window size before subsampling during merges.
     seed : int
@@ -54,16 +60,20 @@ class MMDEW:
         self,
         gamma: float | None = None,
         threshold: float | None = None,
+        confirmation_window: int = 1,
         min_elements_per_window: int = 1,
         seed: int = 1234,
     ) -> None:
         self.gamma = gamma
         self.threshold = threshold
+        self.confirmation_window = max(1, confirmation_window)
         self.min_elements_per_window = min_elements_per_window
         self.rng = np.random.default_rng(seed)
         self.windows: list[_Window] = []
         self.stats: list[float] = []
         self._drift_detected: bool = False
+        self._confirm_count: int = 0
+        self._candidate_split: int = 0
         self.total_insertions: int = 0
         self._init_buffer: list[np.ndarray] | None = (
             [] if gamma is None else None
@@ -99,10 +109,12 @@ class MMDEW:
         return self._drift_detected
 
     def reset(self) -> None:
-        """Clear all state, preserving gamma and threshold."""
+        """Clear all state, preserving gamma, threshold, and confirmation_window."""
         self.windows = []
         self.stats = []
         self._drift_detected = False
+        self._confirm_count = 0
+        self._candidate_split = 0
         self.total_insertions = 0
 
     # ------------------------------------------------------------------
@@ -132,11 +144,19 @@ class MMDEW:
         self._drift_detected = False
         split = self._has_change()
         if split > 0:
-            self._drift_detected = True
-            self.windows = self.windows[split:]
-            for w in self.windows:
-                w.XY = w.XY[:-split]
-                w.n_XY = w.n_XY[:-split]
+            self._confirm_count += 1
+            self._candidate_split = split
+            if self._confirm_count >= self.confirmation_window:
+                self._drift_detected = True
+                self.windows = self.windows[split:]
+                for w in self.windows:
+                    w.XY = w.XY[:-split]
+                    w.n_XY = w.n_XY[:-split]
+                self._confirm_count = 0
+                self._candidate_split = 0
+        else:
+            self._confirm_count = 0
+            self._candidate_split = 0
 
         self._merge()
 
