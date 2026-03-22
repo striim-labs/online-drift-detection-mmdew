@@ -19,5 +19,3 @@ for x in stream:
     if detector.drift_detected:
         print("Distribution shift detected")
 ```
-
-See `PLAN.md` for the full project roadmap.
