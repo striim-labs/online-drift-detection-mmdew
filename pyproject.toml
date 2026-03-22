@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest", "matplotlib", "jupyter"]
 serve = ["fastapi", "uvicorn[standard]", "confluent-kafka"]
+demo = ["streamlit", "plotly"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
