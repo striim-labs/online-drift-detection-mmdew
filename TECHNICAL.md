@@ -468,11 +468,11 @@ When `recalibrate_after_detection=True` (default), the detector automatically ad
 
 **Phase 1 — Gamma (50 observations):**
 
-Immediately after detection, a raw-observation buffer (`_recal_buffer`) activates. The next 50 observations are collected as raw data (not subsampled window elements — subsampled elements underestimate gamma because they're not representative). Gamma is recomputed via `median_heuristic()`. Windows are reset (kernel sums computed with the old gamma are invalid). The 50 buffered observations are replayed with the new gamma, seeding the fresh window structure.
+Immediately after detection, a raw-observation buffer (`_recal_buffer`) activates. The next 50 observations are collected as raw data (not subsampled window elements — subsampled elements underestimate gamma because they're not representative). During this phase, change detection is suspended: observations are only buffered, not inserted into the window structure. Gamma is recomputed via `median_heuristic()`. Windows are reset (kernel sums computed with the old gamma are invalid). The 50 buffered observations are replayed with the new gamma, seeding the fresh window structure.
 
 **Phase 2 — Threshold (cooldown observations):**
 
-After the gamma reset, a full cooldown begins. During cooldown, `_has_change()` is called each step to record real MMD² stats in `_cooldown_stats`, but detection results are ignored. At cooldown's end, `_recalibrate()` sets the threshold to the 95th percentile of non-zero cooldown stats. Detection resumes with mature windows and a correctly calibrated threshold.
+After the gamma reset, a full cooldown begins. During cooldown, `_has_change()` is called each step to record real MMD² stats in `_cooldown_stats`, but detection results are ignored. At cooldown's end, `_recalibrate()` sets the threshold to the **99th percentile** of non-zero cooldown stats. The 99th percentile (rather than 95th) is needed because consecutive MMD² values are highly autocorrelated (lag-1 ≈ 0.87): exceedances cluster into long runs, and a p95 threshold can produce runs exceeding the confirmation window on stationary data, causing false re-detections (empirically observed on Normal→Uniform).
 
 **Why two phases:** Gamma must be recalibrated before the threshold because the threshold depends on the noise floor under the current gamma. If both were done simultaneously from the same data, the threshold would be calibrated from stats computed with the wrong gamma. The two-phase approach ensures: (1) gamma is set from raw data, (2) windows rebuild with the correct gamma, (3) threshold is set from stable stats under the correct gamma.
 
@@ -481,11 +481,11 @@ After the gamma reset, a full cooldown begins. During cooldown, `_has_change()` 
 ```
 Detection confirmed
     → _needs_gamma_recal = True, _recal_buffer = []
-    → buffer 50 raw observations
+    → buffer 50 raw observations (detection suspended)
     → recompute gamma, reset windows, replay buffer
     → _cooldown_remaining = cooldown
     → collect _cooldown_stats during cooldown
-    → _recalibrate(): threshold = p95(nonzero_stats)
+    → _recalibrate(): threshold = p99(nonzero_stats)
     → detection resumes
 ```
 

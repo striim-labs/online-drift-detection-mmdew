@@ -333,3 +333,78 @@ def test_recalibration_skipped_with_short_cooldown():
     assert det.threshold == original_threshold, (
         "Threshold should not change when cooldown is too short for recalibration"
     )
+
+
+def test_no_false_redetections_after_distribution_change():
+    """Normal→Uniform must produce exactly one detection, not repeated
+    false re-detections after recalibration.
+
+    Regression test: with p95 recalibration threshold and the high
+    autocorrelation of MMD² stats, stationary Uniform data could produce
+    runs of 20+ consecutive exceedances, triggering false re-detections.
+    The fix uses p99 for post-detection recalibration.
+    """
+    rng = np.random.default_rng(42)
+    n_pre = 2500
+    n_post = 2500
+    pre_data = rng.standard_normal((n_pre, 1))
+    post_data = rng.uniform(-4, 4, size=(n_post, 1))
+    data = np.concatenate([pre_data, post_data])
+
+    # Calibrate threshold from stationary pre-change data (p95)
+    cal = MMDEW(gamma=None, threshold=None, seed=99)
+    for x in pre_data:
+        cal.update(x)
+    nonzero = [s for s in cal.stats if s > 0]
+    threshold = float(np.percentile(nonzero, 95))
+
+    det = MMDEW(
+        gamma=None, threshold=threshold,
+        confirmation_window=20, cooldown=500,
+        recalibrate_after_detection=True, seed=42,
+    )
+    detections = []
+    for x in data:
+        det.update(x)
+        if det.drift_detected:
+            detections.append(det.total_insertions)
+
+    assert len(detections) == 1, (
+        f"Expected exactly 1 detection (the real drift), got {len(detections)} "
+        f"at {detections}. False re-detections indicate recalibration threshold "
+        f"is too aggressive for the post-change noise floor."
+    )
+    assert detections[0] > n_pre, (
+        f"Detection at {detections[0]} is before the change point {n_pre}"
+    )
+
+
+def test_recal_buffer_does_not_redetect():
+    """During gamma recalibration (50-obs buffer phase), the detector
+    must not report drift — the stale gamma makes detection unreliable
+    and the windows will be reset anyway.
+    """
+    rng = np.random.default_rng(42)
+    det = MMDEW(gamma=0.005, threshold=0.2,
+                confirmation_window=1, cooldown=500,
+                recalibrate_after_detection=True)
+
+    for _ in range(100):
+        det.update(rng.standard_normal(3))
+
+    # Trigger detection with a large shift
+    detected = False
+    for _ in range(100):
+        det.update(rng.standard_normal(3) + 5.0)
+        if det.drift_detected:
+            detected = True
+            break
+
+    assert detected, "Should detect the shift"
+
+    # During the next 50 observations (recal buffer phase), no detection
+    for i in range(50):
+        det.update(rng.standard_normal(3) + 5.0)
+        assert det.drift_detected is False, (
+            f"Detection at step {i} during gamma recal buffer phase"
+        )

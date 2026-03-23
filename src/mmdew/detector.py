@@ -127,7 +127,14 @@ class MMDEW:
 
         if self._recal_buffer is not None:
             self._recal_buffer.append(x)
-            self._insert(x)
+            # Do not call _insert() here — windows will be reset when the
+            # buffer is full, so any insertions during this phase are
+            # discarded.  Worse, _insert() runs change detection with the
+            # stale gamma, which can trigger false re-detections that
+            # reset the buffer and delay gamma recalibration.
+            self._drift_detected = False
+            self.stats.append(0.0)
+            self.total_insertions += 1
             if len(self._recal_buffer) >= _DEFAULT_BUFFER_SIZE:
                 buf = np.array(self._recal_buffer)
                 self.gamma = median_heuristic(buf)
@@ -301,8 +308,12 @@ class MMDEW:
     def _recalibrate(self) -> None:
         """Recalibrate threshold from stats collected during cooldown.
 
-        Uses the 95th percentile of non-zero cooldown stats.  Requires at
-        least ``_MIN_RECALIBRATION_OBS`` non-zero stats; otherwise the
+        Uses the 99th percentile of non-zero cooldown stats.  The 99th
+        percentile (rather than 95th) is needed because consecutive MMD²
+        values are highly autocorrelated — exceedances cluster into runs,
+        and a p95 threshold can produce runs exceeding the confirmation
+        window on stationary data, causing false re-detections.  Requires
+        at least ``_MIN_RECALIBRATION_OBS`` non-zero stats; otherwise the
         existing threshold is kept.
         """
         if self.threshold is None:
@@ -311,7 +322,7 @@ class MMDEW:
         nonzero = [s for s in self._cooldown_stats if s > 0]
         if len(nonzero) >= self._MIN_RECALIBRATION_OBS:
             self.threshold = round(
-                float(np.percentile(nonzero, 95)), 4
+                float(np.percentile(nonzero, 99)), 4
             )
         self._cooldown_stats = []
 
