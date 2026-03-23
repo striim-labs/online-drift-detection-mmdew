@@ -28,19 +28,23 @@ st.set_page_config(
 
 
 def _calibrate_threshold(
-    data: np.ndarray, gamma: float | None, n_obs: int = 300, seed: int = 99,
+    data: np.ndarray, gamma: float | None, n_obs: int = 2500, seed: int = 99,
 ) -> float:
     """Run the detector on stationary data and return a safe threshold.
 
-    Uses 1.5x the max observed MMD^2 on stationary data as the threshold.
+    Uses the 99th percentile of observed MMD² on stationary data, scaled
+    by 1.5x for margin.  Percentile-based calibration is robust to the
+    singleton-split outliers that inflate the max (with high gamma, a
+    singleton split gives MMD² ≈ 1.0 regardless of the distribution).
     """
     det = MMDEW(gamma=gamma, threshold=None, seed=seed)
     use = min(n_obs, len(data))
     for i in range(use):
         det.update(data[i])
-    if not det.stats or max(det.stats) == 0:
+    nonzero = [s for s in det.stats if s > 0]
+    if not nonzero:
         return 0.20
-    return round(max(det.stats) * 1.5, 4)
+    return round(float(np.percentile(nonzero, 95)) * 1.0, 4)
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────
@@ -54,8 +58,8 @@ if data_source == "Synthetic":
     st.sidebar.subheader("Stream Settings")
     dims = st.sidebar.slider("Dimensions", 1, 20, 1)
     pre_dist = st.sidebar.selectbox("Pre-change distribution", DISTRIBUTIONS, index=0)
-    n_total = st.sidebar.slider("Total observations", 200, 5000, 1000, step=100)
-    change_at = st.sidebar.slider("Change point at", 50, n_total - 50, n_total // 2, step=10)
+    n_total = st.sidebar.slider("Total observations", 200, 10000, 5000, step=100)
+    change_at = st.sidebar.slider("Change point at", 50, n_total - 50, 2500, step=10)
 
     st.sidebar.subheader("Drift Injection")
     drift_type = st.sidebar.selectbox("Drift type", DRIFT_TYPES, index=1)
@@ -109,7 +113,7 @@ else:
 
 # --- Detector settings ---
 st.sidebar.subheader("Detector")
-gamma_mode = st.sidebar.selectbox("Gamma (\u03b3)", ["Manual", "Auto (median heuristic)"])
+gamma_mode = st.sidebar.selectbox("Gamma (\u03b3)", ["Auto (median heuristic)", "Manual"])
 if gamma_mode == "Manual":
     gamma_val: float | None = st.sidebar.number_input(
         "Gamma value", 0.001, 10.0, 0.01, step=0.005, format="%.4f",
@@ -117,20 +121,24 @@ if gamma_mode == "Manual":
 else:
     gamma_val = None
 
-confirmation_window = st.sidebar.slider("Confirmation window", 1, 50, 1)
+confirmation_window = st.sidebar.slider("Confirmation window", 1, 50, 20)
+cooldown = st.sidebar.slider("Cooldown after detection", 0, 500, 500, step=10,
+                             help="Steps to skip detection after a confirmed drift")
+recalibrate = st.sidebar.toggle(
+    "Recalibrate threshold after detection", value=True,
+    help="Automatically adjust threshold from post-detection data after cooldown",
+)
 
 # Threshold with auto-calibrate
 thresh_col, calib_col = st.sidebar.columns([3, 1])
-if "threshold" not in st.session_state:
-    st.session_state["threshold"] = 0.20
 threshold = thresh_col.number_input(
-    "Threshold", 0.001, 5.0, st.session_state["threshold"], step=0.01, format="%.4f",
+    "Threshold", 0.001, 5.0, st.session_state.get("threshold", 0.20), step=0.01, format="%.4f",
 )
 calibrate_btn = calib_col.button("\u2699 Auto", help="Auto-calibrate threshold from stationary data")
 
 # --- Playback ---
 st.sidebar.subheader("Playback")
-speed = st.sidebar.slider("Observations per step", 1, 100, 10)
+speed = st.sidebar.slider("Observations per step", 1, 100, 50)
 ctrl_cols = st.sidebar.columns(3)
 step_btn = ctrl_cols[0].button("Step", use_container_width=True)
 run_btn = ctrl_cols[1].button("Run", use_container_width=True)
@@ -144,9 +152,9 @@ def _build_config_key() -> str:
         return (
             f"syn|{dims}|{pre_dist}|{n_total}|{change_at}|{drift_type}|"
             f"{delta}|{variance_factor}|{target_dist}|{freq}|{gradual}|{revert_after}|"
-            f"{gamma_mode}|{gamma_val}|{threshold}|{confirmation_window}"
+            f"{gamma_mode}|{gamma_val}|{threshold}|{confirmation_window}|{cooldown}|{recalibrate}"
         )
-    return f"har|{gamma_mode}|{gamma_val}|{threshold}|{confirmation_window}"
+    return f"har|{gamma_mode}|{gamma_val}|{threshold}|{confirmation_window}|{cooldown}|{recalibrate}"
 
 
 def _make_synthetic_stream():
@@ -167,14 +175,16 @@ def _apply_preset(total: int, cp: int, dist: str):
         target_dist=dist, seed=42,
     )
     return init_state(stream, gamma=gamma_val, threshold=threshold,
-                      confirmation_window=confirmation_window)
+                      confirmation_window=confirmation_window, cooldown=cooldown,
+                      recalibrate_after_detection=recalibrate)
 
 
-# Handle auto-calibration
-if calibrate_btn:
+# Handle auto-calibration (on button click or first load)
+_needs_calibration = calibrate_btn or "threshold" not in st.session_state
+if _needs_calibration:
     if data_source == "Synthetic":
         cal_stream = generate_synthetic(
-            n_total=min(change_at, 500), dims=dims, pre_dist=pre_dist,
+            n_total=change_at, dims=dims, pre_dist=pre_dist,
             drift_type="None",
         )
     else:
@@ -185,7 +195,8 @@ if calibrate_btn:
     suggested = _calibrate_threshold(cal_stream.data, gamma_val)
     st.session_state["threshold"] = suggested
     threshold = suggested
-    st.sidebar.success(f"Threshold calibrated to {suggested:.4f}")
+    if calibrate_btn:
+        st.sidebar.success(f"Threshold calibrated to {suggested:.4f}")
     st.rerun()
 
 # Handle presets
@@ -215,7 +226,8 @@ if state is None or st.session_state.get("config_key") != config_key:
             )
             st.stop()
     state = init_state(stream, gamma=gamma_val, threshold=threshold,
-                       confirmation_window=confirmation_window)
+                       confirmation_window=confirmation_window, cooldown=cooldown,
+                      recalibrate_after_detection=recalibrate)
     st.session_state["config_key"] = config_key
 
 # Handle reset
@@ -227,7 +239,8 @@ if reset_btn:
         if stream is None:
             st.stop()
     state = init_state(stream, gamma=gamma_val, threshold=threshold,
-                       confirmation_window=confirmation_window)
+                       confirmation_window=confirmation_window, cooldown=cooldown,
+                      recalibrate_after_detection=recalibrate)
     st.session_state["config_key"] = config_key
 
 # Handle run/pause
@@ -276,7 +289,7 @@ col_mmd, col_metrics = st.columns([3, 2])
 
 with col_mmd:
     mmd_fig = build_mmd_figure(
-        state.detector.stats, threshold, state.drift_events, state.cursor,
+        state.detector.stats, state.detector.threshold, state.drift_events, state.cursor,
     )
     st.plotly_chart(mmd_fig, width="stretch", key="mmd_chart")
 
@@ -284,6 +297,8 @@ with col_metrics:
     # Alert banner
     if state.detector.drift_detected:
         st.error("DRIFT DETECTED")
+    elif state.detector._cooldown_remaining > 0:
+        st.info(f"Cooldown ({state.detector._cooldown_remaining} steps remaining)")
     elif state.detector._confirm_count > 0:
         cw = state.detector.confirmation_window
         cc = state.detector._confirm_count

@@ -45,12 +45,16 @@ def init_state(
     gamma: float | None,
     threshold: float,
     confirmation_window: int = 1,
+    cooldown: int = 0,
+    recalibrate_after_detection: bool = True,
     seed: int = 42,
 ) -> DemoState:
     """Create a fresh DemoState and store it in session_state."""
     detector = MMDEW(
         gamma=gamma, threshold=threshold,
-        confirmation_window=confirmation_window, seed=seed,
+        confirmation_window=confirmation_window, cooldown=cooldown,
+        recalibrate_after_detection=recalibrate_after_detection,
+        seed=seed,
     )
     pca_1d = _compute_pca(stream.data)
     state = DemoState(

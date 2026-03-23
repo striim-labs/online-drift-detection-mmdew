@@ -165,3 +165,171 @@ def test_confirmation_window_filters_transient_spike():
         assert detector.drift_detected is False, (
             "After transient spike reverts, no drift should be detected"
         )
+
+
+def test_confirmation_window_high_still_detects_permanent_shift():
+    """Even with confirmation_window=50, a permanent shift must be detected.
+
+    Regression test: without merge-boundary protection, the merge cascade
+    mixes pre-change and post-change windows during the confirmation period,
+    diluting the MMD² signal below threshold before 50 confirmations accumulate.
+    """
+    rng = np.random.default_rng(42)
+    detector = MMDEW(gamma=0.005, threshold=0.2, confirmation_window=50)
+
+    for _ in range(100):
+        detector.update(rng.standard_normal(3))
+
+    detected = False
+    for _ in range(500):
+        detector.update(rng.standard_normal(3) + 5.0)
+        if detector.drift_detected:
+            detected = True
+            break
+
+    assert detected, (
+        "Permanent shift must be detected even with confirmation_window=50"
+    )
+
+
+def test_confirmation_window_no_stranded_windows():
+    """Window count must stay O(log t) after detection with a high
+    confirmation window.
+
+    Regression test: without boundary cleanup, stranded equal-size window
+    pairs accumulate at old boundary positions, inflating the window count.
+    After detection (and the post-detection monitoring period), the window
+    count should return to a normal logarithmic level.
+    """
+    rng = np.random.default_rng(42)
+    # Strong signal that will be detected even with confirmation_window=50
+    detector = MMDEW(gamma=0.005, threshold=0.2, confirmation_window=50)
+
+    for _ in range(100):
+        detector.update(rng.standard_normal(3))
+
+    detected = False
+    for _ in range(500):
+        detector.update(rng.standard_normal(3) + 5.0)
+        if detector.drift_detected:
+            detected = True
+            break
+
+    assert detected, "Should detect drift before checking window count"
+
+    # Feed more data after detection — windows should be clean
+    for _ in range(200):
+        detector.update(rng.standard_normal(3) + 5.0)
+
+    import math
+    max_expected = 3 * math.ceil(math.log2(detector.total_insertions + 1))
+    assert len(detector.windows) <= max_expected, (
+        f"Window count {len(detector.windows)} exceeds 3·log₂(t) = {max_expected}; "
+        f"stranded windows are not being cleaned up"
+    )
+
+
+def test_cooldown_prevents_redetection():
+    """Cooldown suppresses false re-detections after a confirmed drift.
+
+    Without cooldown, a sharp gamma on post-detection data produces noisy
+    MMD² estimates that exceed the pre-change-calibrated threshold, causing
+    repeated false detections.
+    """
+    # High gamma produces noisy post-detection estimates that cause
+    # false re-detections (the user's newest-2.png scenario).
+    rng = np.random.default_rng(42)
+    det_no_cd = MMDEW(gamma=1.0, threshold=0.3, confirmation_window=1, cooldown=0,
+                      recalibrate_after_detection=False)
+    for _ in range(100):
+        det_no_cd.update(rng.standard_normal(1))
+    rng_post = np.random.default_rng(99)
+    detections_no_cd = 0
+    for _ in range(500):
+        det_no_cd.update(rng_post.standard_normal(1) * 3.0)
+        if det_no_cd.drift_detected:
+            detections_no_cd += 1
+
+    # With cooldown — should have fewer detections
+    rng2 = np.random.default_rng(42)
+    det_cd = MMDEW(gamma=1.0, threshold=0.3, confirmation_window=1, cooldown=300,
+                   recalibrate_after_detection=False)
+    for _ in range(100):
+        det_cd.update(rng2.standard_normal(1))
+    rng_post2 = np.random.default_rng(99)
+    detections_cd = 0
+    for _ in range(500):
+        det_cd.update(rng_post2.standard_normal(1) * 3.0)
+        if det_cd.drift_detected:
+            detections_cd += 1
+
+    assert detections_cd < detections_no_cd, (
+        f"Cooldown should reduce re-detections: "
+        f"got {detections_cd} with cooldown vs {detections_no_cd} without"
+    )
+
+
+# ── Threshold recalibration tests ────────────────────────────────────────
+
+
+def test_recalibration_updates_threshold():
+    """After detection + two cooldowns (gamma then threshold), threshold
+    is recalibrated from cooldown stats."""
+    rng = np.random.default_rng(42)
+    original_threshold = 0.3
+    det = MMDEW(gamma=1.0, threshold=original_threshold,
+                cooldown=100, recalibrate_after_detection=True)
+
+    for _ in range(100):
+        det.update(rng.standard_normal(1))
+    # Need enough data for: detection + cooldown1 (gamma) + cooldown2 (threshold)
+    for _ in range(400):
+        det.update(rng.standard_normal(1) * 3.0)
+
+    assert det.threshold != original_threshold, (
+        "Threshold should be recalibrated after cooldown"
+    )
+    assert det.threshold > 0, "Recalibrated threshold must be positive"
+
+
+def test_recalibration_updates_gamma_and_threshold():
+    """Recalibration should update both gamma and threshold for the new distribution."""
+    rng = np.random.default_rng(42)
+    original_gamma = 1.0
+    original_threshold = 0.3
+    det = MMDEW(gamma=original_gamma, threshold=original_threshold,
+                cooldown=100, recalibrate_after_detection=True)
+
+    for _ in range(100):
+        det.update(rng.standard_normal(1))
+    for _ in range(300):
+        det.update(rng.standard_normal(1) * 3.0)
+
+    # Both should have been updated after detection + cooldown
+    assert det.gamma != original_gamma, (
+        "Gamma should be recalibrated for the post-change distribution"
+    )
+    assert det.threshold != original_threshold, (
+        "Threshold should be recalibrated for the post-change distribution"
+    )
+    # Gamma should decrease (post-change data has wider spread)
+    assert det.gamma < original_gamma, (
+        f"Gamma should decrease for wider distribution: {det.gamma} vs {original_gamma}"
+    )
+
+
+def test_recalibration_skipped_with_short_cooldown():
+    """Recalibration is skipped when cooldown < _MIN_RECALIBRATION_OBS."""
+    rng = np.random.default_rng(42)
+    original_threshold = 0.3
+    det = MMDEW(gamma=1.0, threshold=original_threshold,
+                cooldown=10, recalibrate_after_detection=True)
+
+    for _ in range(100):
+        det.update(rng.standard_normal(1))
+    for _ in range(200):
+        det.update(rng.standard_normal(1) * 3.0)
+
+    assert det.threshold == original_threshold, (
+        "Threshold should not change when cooldown is too short for recalibration"
+    )

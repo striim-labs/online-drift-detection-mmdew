@@ -87,3 +87,4 @@ cython_debug/
 data/
 .DS_Store
 PLAN.md
+INTERMEDIATE_PLAN.md

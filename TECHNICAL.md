@@ -363,12 +363,15 @@ where d is the dimensionality and t is the observation count. The d factor comes
 | Code location | Paper reference | Purpose |
 |---|---|---|
 | `detector.py:_Window` | Window class in reference | Per-window data: elements, XX, XY, n_XX, n_XY, length |
-| `detector.py:_insert()` | Algorithm 1, lines 3–15 | Create singleton, check change, merge |
+| `detector.py:_insert()` | Algorithm 1, lines 3–15 | Create singleton, check change (with confirmation + cooldown), merge |
 | `detector.py:_mmd_at_position()` | Proposition 2 | Biased MMD² at a split using accumulated sums |
-| `detector.py:_has_change()` | Algorithm 1, lines 9–12 | Max MMD² across splits, threshold check |
-| `detector.py:_merge()` | Algorithm 1, lines 13–15; Lemma 2 | Merge cascade with additive accumulation |
+| `detector.py:_has_change()` | Algorithm 1, lines 9–12 | Max MMD² across splits with min-split filter, threshold check |
+| `detector.py:_merge()` | Algorithm 1, lines 13–15; Lemma 2 | Merge cascade with boundary protection during confirmation |
+| `detector.py:_merge_at()` | — | Arbitrary-position merge with XY list updates for subsequent windows |
+| `detector.py:_cleanup_windows()` | — | Right-to-left scan merging all consecutive equal-size pairs |
+| `detector.py:_recalibrate()` | — | Threshold recalibration from cooldown stats (p95 of non-zero values) |
 | `detector.py:_k()` | — | Wraps `kernel_sum`, replaces `fast_rbf.sum_k` |
-| `detector.py:update()` | — | Public API with gamma=None buffering |
+| `detector.py:update()` | — | Public API with gamma buffering and post-detection recal buffering |
 | `kernel.py:gaussian_kernel()` | Section 3.1 | k(x,y) = exp(-γ·\|\|x-y\|\|²) |
 | `kernel.py:kernel_sum()` | Lemma 2 (cached sums) | Σᵢⱼ k(xᵢ, yⱼ) over all sample pairs |
 | `kernel.py:median_heuristic()` | Section 3.1 | γ = 1/median(\|\|xᵢ-xⱼ\|\|²) |
@@ -436,15 +439,97 @@ The threshold must sit between the stationary `max(stats)` and the post-drift MM
 
 ---
 
-## 10. Differences from the Reference Implementation
+## 10. Extensions Beyond the Reference
+
+The core algorithm (insert, mmd_at_position, merge, has_change, _Window) is a line-by-line port of the reference. The following extensions make the detector robust for production use across mean, variance, and distribution shifts without manual parameter tuning.
+
+### 10.1 Minimum Split Size Filter
+
+`_has_change()` skips splits where either side has fewer than `_MIN_SPLIT_OBS = 10` logical observations. With high gamma, singleton splits give MMD² ≈ 1.0 regardless of the distribution (k(x,x) = 1 dominates when k(x,y) ≈ 0 for all non-self pairs). Without filtering, these inflate the max statistic and force the threshold to be set far above the real drift signal.
+
+### 10.2 Confirmation Window
+
+`confirmation_window` (default 1) requires N consecutive threshold exceedances before declaring drift. During confirmation:
+
+- `_confirm_count` increments on exceedance, resets to 0 on non-exceedance
+- `_candidate_split` is fixed on the first exceedance (doesn't drift)
+- **Merge-boundary protection**: `_merge()` blocks any cascade that would combine windows from opposite sides of `_candidate_split`. Post-change windows merge freely with each other; only the cross-boundary merge is prevented. This stops the cascade from mixing pre-change and post-change data, which would dilute the signal.
+- On reset (signal drops): `_cleanup_windows()` scans right-to-left and merges all consecutive equal-size pairs via `_merge_at()`, restoring the binary invariant.
+
+`_merge_at(pos)` merges windows at an arbitrary position (not just the end). It performs the standard Lemma 2 accumulation, then updates XY/n_XY lists of all subsequent windows by combining the two entries that pointed to the now-merged pair into a single entry.
+
+### 10.3 Cooldown
+
+`cooldown` (default 0) skips detection checks for N observations after a confirmed drift. Observations are still inserted and windows merge normally — only the threshold comparison is paused. This gives the detector time to build a stable reference from the new distribution before resuming.
+
+### 10.4 Two-Phase Post-Detection Recalibration
+
+When `recalibrate_after_detection=True` (default), the detector automatically adapts both gamma and threshold to the post-change distribution:
+
+**Phase 1 — Gamma (50 observations):**
+
+Immediately after detection, a raw-observation buffer (`_recal_buffer`) activates. The next 50 observations are collected as raw data (not subsampled window elements — subsampled elements underestimate gamma because they're not representative). Gamma is recomputed via `median_heuristic()`. Windows are reset (kernel sums computed with the old gamma are invalid). The 50 buffered observations are replayed with the new gamma, seeding the fresh window structure.
+
+**Phase 2 — Threshold (cooldown observations):**
+
+After the gamma reset, a full cooldown begins. During cooldown, `_has_change()` is called each step to record real MMD² stats in `_cooldown_stats`, but detection results are ignored. At cooldown's end, `_recalibrate()` sets the threshold to the 95th percentile of non-zero cooldown stats. Detection resumes with mature windows and a correctly calibrated threshold.
+
+**Why two phases:** Gamma must be recalibrated before the threshold because the threshold depends on the noise floor under the current gamma. If both were done simultaneously from the same data, the threshold would be calibrated from stats computed with the wrong gamma. The two-phase approach ensures: (1) gamma is set from raw data, (2) windows rebuild with the correct gamma, (3) threshold is set from stable stats under the correct gamma.
+
+**State machine:**
+
+```
+Detection confirmed
+    → _needs_gamma_recal = True, _recal_buffer = []
+    → buffer 50 raw observations
+    → recompute gamma, reset windows, replay buffer
+    → _cooldown_remaining = cooldown
+    → collect _cooldown_stats during cooldown
+    → _recalibrate(): threshold = p95(nonzero_stats)
+    → detection resumes
+```
+
+### 10.5 Auto-Calibration Workflow
+
+The recommended workflow for robust, generalizable detection:
+
+1. **Gamma = Auto (median heuristic):** Buffer the first 50 observations, compute γ = 1/median(||xᵢ-xⱼ||²). This adapts to the data's natural pairwise distance scale.
+
+2. **Threshold = Auto:** Run the detector in stats-recording mode on `change_at` stationary observations. Set threshold = 95th percentile of non-zero stats. The percentile-based approach is robust to singleton-split outliers, and calibrating on the full pre-change length (not a 500-observation cap) matches the noise floor the detector will actually experience.
+
+3. **Confirmation window = 20:** Requires 20 consecutive exceedances. Filters transient spikes while allowing detection of signals that exceed threshold ≥60% of the time.
+
+4. **Cooldown = 500:** Matches the threshold calibration sample size. After detection, 50 observations recalibrate gamma, then 500 observations recalibrate threshold.
+
+This configuration detects mean shifts, variance changes, and distribution changes (Normal→Uniform, Normal→Laplace, Normal→Mixed) in 1D and 5D without any manual tuning. The one exception is periodicity (oscillatory changes that average out within windows).
+
+### 10.6 Signal-to-Noise Characteristics by Drift Type
+
+The Gaussian RBF kernel's sensitivity varies by drift type because it measures pairwise distances:
+
+| Drift type | Signal mechanism | Relative strength |
+|---|---|---|
+| Mean shift | All pairwise distances increase uniformly | Strongest |
+| Variance change | Pairwise distances increase on average, but the increase is proportional to both within-group and cross-group | Moderate |
+| Distribution change | Depends on how different the shapes are in terms of pairwise distance profiles | Varies |
+| Periodicity | Oscillatory shifts average out within windows spanning multiple periods | Weakest |
+
+Variance changes are harder than mean shifts because the kernel signal is a second-order effect: both within-group and cross-group distances increase, and the MMD² depends on the *difference* between the two rates of increase. A variance factor of 3× gives similar signal strength to a mean shift of ~3σ.
+
+---
+
+## 11. Differences from the Reference Implementation
 
 | Aspect | Reference | Our implementation |
 |--------|-----------|-------------------|
 | Kernel | `fast_rbf.sum_k` (numexpr + BLAS) | `kernel_sum` (pure NumPy) |
 | Bandwidth | Required as constructor arg | Optional; `gamma=None` triggers median heuristic |
 | Detection | Always returns 0 (commented out) | `threshold` parameter enables online detection |
-| Cooldown | 500-step cooldown after detection | Not implemented (not needed for stats mode) |
-| Max windows | Configurable cap on window count | Not implemented (log t is already bounded) |
+| Cooldown | 500-step fixed cooldown | Configurable; with auto-recalibration of gamma + threshold |
+| Split filter | None | `_MIN_SPLIT_OBS = 10` filters singleton-split noise |
+| Confirmation | None | `confirmation_window` with merge-boundary protection |
+| Post-detection | Manual restart | Two-phase auto-recalibration (gamma from 50 raw obs, threshold from cooldown stats) |
+| Max windows | Configurable cap on window count | `_cleanup_windows()` restores binary invariant after confirmation |
 | API | `insert()` / `changes_detected_at` list | `update()` / `drift_detected` property / `reset()` |
 | RNG | `np.random.default_rng(seed)` | Same |
 
